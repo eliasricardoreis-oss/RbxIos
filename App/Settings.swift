@@ -29,6 +29,9 @@ struct SettingsView: View {
     @AppStorage("clickHaptic") private var clickHaptic = true
     @AppStorage("eyeScale") private var eyeScale = 1.0
     @AppStorage("msaa") private var msaa = 4.0
+    @AppStorage("move") private var move = false
+    @AppStorage("moveLeft") private var moveLeft = false
+    @AppStorage("moveSense") private var moveSense = 40.0
     @AppStorage("boost") private var boost = 0.8
     @AppStorage("coast") private var coast = 1.2
     @AppStorage("height") private var height = 1.6
@@ -44,8 +47,6 @@ struct SettingsView: View {
     @AppStorage("ptKey") private var key = 0.0
     @AppStorage("ptTolerance") private var tolerance = 0.12
     @AppStorage("guard") private var boundary = 0.0
-    @AppStorage("swapHands") private var swapHands = false
-    @AppStorage("trackWidth") private var trackWidth = 960.0
     @AppStorage("depth3d") private var depth3d = true
     @AppStorage("ipd") private var ipd = 0.063
     @AppStorage("surfaces") private var surfaces = false
@@ -72,6 +73,13 @@ struct SettingsView: View {
                 Text("4x").tag(4.0)
             }
             .pickerStyle(.segmented)
+            Toggle("PS Move pela câmera (bolinha ciano)", isOn: $move)
+            if move {
+                Toggle("Ciano é a mão esquerda", isOn: $moveLeft)
+                row("Exigência de cor (maior = menos falso)", $moveSense, 20...80)
+                Text("Gatilho: dobrar o indicador | A/X: baixar o polegar | B/Y: esticar o mindinho | Grip: esticar o dedo do meio. Magenta = a outra mão.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             row("Alcance extra ao esticar", $boost, 0...3)
             row("Manter mão fora da câmera (s)", $coast, 0.3...3)
             row("Altura dos olhos (m)", $height, 0.8...2.1)
@@ -83,13 +91,6 @@ struct SettingsView: View {
             Toggle("Vibração", isOn: $haptics)
             Toggle("Status na tela", isOn: $hud)
             Toggle("Lanterna (mãos no escuro)", isOn: $torch)
-            Toggle("Trocar mãos (se ainda estiverem invertidas)", isOn: $swapHands)
-            Picker("Imagem do rastreamento", selection: $trackWidth) {
-                Text("Leve (640)").tag(640.0)
-                Text("Precisa (960)").tag(960.0)
-                Text("Máxima (1280)").tag(1280.0)
-            }
-            .pickerStyle(.segmented)
             extras
             Text("""
             Polegar+indicador: gatilho | punho: grip

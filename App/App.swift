@@ -39,12 +39,14 @@ final class VRController: UIViewController, ARSessionDelegate {
     private var labels = [UILabel(), UILabel()]
     private let haptics = Haptics()
     private var toys: Toys?
+    private var move = MoveBall()
+    private var moveNodes: [SCNNode] = []
     private var handScale: [Float] = [1, 1]           // o LiDAR calibra
     private var skeletons = [Skeleton(), Skeleton()]
     private var centers: [simd_float3?] = [nil, nil]  // palma no quadro anterior
     private var speeds = [simd_float2(0, 0), simd_float2(0, 0)]   // pixels por segundo
     private var jumps = [0, 0]                        // saltos impossiveis seguidos
-    private var side: [Float] = [0, 0]                // +1 direita, -1 esquerda
+    private var wrongSide = [0, 0]
     private var palmsSince: Double?
     private var palmsDone = false
     private typealias Held = (p: simd_float3, t: Double)
@@ -133,6 +135,15 @@ final class VRController: UIViewController, ARSessionDelegate {
             l.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
             l.isHidden = !Cfg.hud
             view.addSubview(l)
+        }
+        for h in 0..<2 {
+            let ball = SCNSphere(radius: 0.023)
+            ball.firstMaterial?.diffuse.contents = h == 0 ? UIColor.magenta : UIColor.cyan
+            ball.firstMaterial?.lightingModel = .constant
+            let n = SCNNode(geometry: ball)
+            n.isHidden = true
+            scene.rootNode.addChildNode(n)
+            moveNodes.append(n)
         }
         UIDevice.current.isBatteryMonitoringEnabled = true
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(clear)))
@@ -234,6 +245,7 @@ final class VRController: UIViewController, ARSessionDelegate {
         centers[h] = nil
         speeds[h] = .zero
         jumps[h] = 0
+        wrongSide[h] = 0
         controllers.lost(h)
     }
 
@@ -246,6 +258,20 @@ final class VRController: UIViewController, ARSessionDelegate {
         let now = CACurrentMediaTime()
         if game { haptics.poll() }
         controllers.tick()
+        if MoveBall.on { move.update(frame, now: now) } else { move.clear() }
+        for h in 0..<2 {
+            let held = move.seen(h, now: now)
+            if controllers.holding[h] && !held {
+                controllers.holding[h] = false
+                controllers.lost(h)
+            }
+            controllers.holding[h] = held
+            moveNodes[h].isHidden = !held
+            if held, let hit = move.hits[h] {
+                controllers.move(hand: h, ball: hit.position, pose: frame.camera.transform)
+                moveNodes[h].simdPosition = hit.position + controllers.offset(h)
+            }
+        }
         toys?.step(controllers, dt: Float(min(max(frame.timestamp - lastFrame, 0), 0.05)))
         lastFrame = frame.timestamp
         if now - since >= 1 {
@@ -258,7 +284,13 @@ final class VRController: UIViewController, ARSessionDelegate {
             if ProcessInfo.processInfo.thermalState.rawValue >= 2 { tracking += " | ESQUENTANDO" }
             let e = now - seenAt[0] < 0.3 ? controllers.buttonName(0) : "--"
             let d = now - seenAt[1] < 0.3 ? controllers.buttonName(1) : "--"
-            let text = "E \(e) | D \(d) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())"
+            var balls = ""
+            for h in 0..<2 where move.seen(h, now: now) {
+                let eye = frame.camera.transform.columns.3
+                let cm = move.hits[h].map { Int(simd_distance($0.position, simd_float3(eye.x, eye.y, eye.z)) * 100) } ?? 0
+                balls += " | MOVE \(h == 0 ? "E" : "D") \(cm)cm"
+            }
+            let text = "E \(e) | D \(d)\(balls) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())"
             labels.forEach { $0.text = text }
             frames = 0; detections = 0; since = now
         }
@@ -292,51 +324,27 @@ final class VRController: UIViewController, ARSessionDelegate {
     }
 
     // qual deteccao e qual mao: posicao anterior vale mais que o palpite de lado
-    private func assign(_ found: [HandSample], now: Double, width: Float) -> [(Int, HandSample)] {
-        let sides = found.indices.map { i in
-            HandSides.evidence(found[i], other: found.count == 2 ? found[1 - i] : nil, imageWidth: width)
-        }
-        func cost(_ i: Int, _ h: Int) -> Float {
-            let s = found[i]
-            let wrong = max(0, h == 1 ? -sides[i] : sides[i])   // quanto as pistas discordam
+    private func assign(_ found: [HandSample], now: Double) -> [(Int, HandSample)] {
+        func cost(_ s: HandSample, _ h: Int) -> Float {
+            let wrong = s.right != (h == 1)
             var c: Float = 0
             if now - seenAt[h] < 0.5, let old = recent[h]?.middle, let m = s.middle {
                 // compara com onde a mao deveria estar agora, nao onde estava
                 let guess = old + speeds[h] * Float(min(now - seenAt[h], 0.1))
                 c += min(simd_distance(guess, m) / max(s.palm, 1), 6)
-                c += wrong * 0.8          // com historico, o lado pesa menos
+                if wrong { c += 0.8 }    // com historico, o lado pesa menos
             } else {
                 c += 2
-                c += wrong * 2
+                if wrong { c += 1.5 }
             }
             return c
         }
         if found.count >= 2 {
-            let straight = cost(0, 0) + cost(1, 1)
-            let crossed = cost(0, 1) + cost(1, 0)
+            let straight = cost(found[0], 0) + cost(found[1], 1)
+            let crossed = cost(found[0], 1) + cost(found[1], 0)
             return straight <= crossed ? [(0, found[0]), (1, found[1])] : [(1, found[0]), (0, found[1])]
         }
-        return found.indices.map { (cost($0, 0) <= cost($0, 1) ? 0 : 1, found[$0]) }
-    }
-
-    // as maos estao nos controles errados: troca tudo de lado
-    private func fixSides(now: Double) {
-        let live = [now - seenAt[0] < 0.3, now - seenAt[1] < 0.3]
-        let both = live[0] && live[1]
-        guard both ? side[0] - side[1] > 0.5
-                   : (live[0] && side[0] > 0.45) || (live[1] && side[1] < -0.45) else { return }
-        for h in 0..<2 { forget(h) }
-        recent.swapAt(0, 1)
-        seenAt.swapAt(0, 1)
-        realAt.swapAt(0, 1)
-        side.swapAt(0, 1)
-        handScale.swapAt(0, 1)
-        depth.swapAt(0, 1)
-        skeletons.swapAt(0, 1)
-        filters = [[OneEuro]](repeating: [OneEuro](repeating: OneEuro(), count: 21), count: 2)
-        held = held.map { $0.map { _ in nil } }
-        roots = [OneEuro(), OneEuro()]
-        last = [nil, nil]
+        return found.map { (cost($0, 0) <= cost($0, 1) ? 0 : 1, $0) }
     }
 
     private func apply(_ found: [HandSample], size: CGSize, k: simd_float3x3, pose: simd_float4x4,
@@ -344,17 +352,18 @@ final class VRController: UIViewController, ARSessionDelegate {
         detections += 1
         var seen = [false, false]
         let now = CACurrentMediaTime()
-        fixSides(now: now)
-        for (h, sample) in assign(found, now: now, width: Float(size.width)) {
+        for (h, sample) in assign(found, now: now) {
             let pts = sample.pts
             guard let wrist = pts[0], let middle = pts[9] else { continue }
             let palm = simd_distance(wrist, middle)
             if palm < 5 { continue }
-            // junta as pistas de lado ao longo do tempo
-            if !sample.tracked {
-                let other = found.count == 2 ? found.first { !$0.same(as: sample) } : nil
-                let clue = HandSides.evidence(sample, other: other, imageWidth: Float(size.width))
-                side[h] = now - seenAt[h] > 0.5 ? clue : side[h] + (clue - side[h]) * 0.15
+            // uma mao sozinha no lado errado por muito tempo: troca de controle
+            wrongSide[h] = found.count == 1 && !sample.tracked && sample.right != (h == 1) ? wrongSide[h] + 1 : 0
+            if wrongSide[h] > 20 {
+                forget(h)
+                recent[h] = nil
+                seenAt[h] = 0
+                continue
             }
             seen[h] = true
             if let old = recent[h]?.middle, now - seenAt[h] < 0.2 {

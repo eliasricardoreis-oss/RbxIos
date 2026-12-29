@@ -56,7 +56,6 @@ final class HandDetector {
     private var pool: CVPixelBufferPool?
     private let ci = CIContext()
     private var lastStamp = 0
-    private var poolWidth = 0
     #endif
 
     private(set) var name = "Vision"
@@ -206,9 +205,9 @@ final class HandDetector {
         return result.landmarks.enumerated().compactMap { item -> HandSample? in
             let i = item.offset, marks = item.element
             guard marks.count == 21 else { return nil }
-            // na API Tasks o rotulo ja e o da mao da pessoa (imagem sem espelho)
+            // o MediaPipe supoe imagem espelhada; com a camera traseira o lado inverte
             let right = result.handedness.indices.contains(i)
-                && result.handedness[i].first?.categoryName == "Right"
+                && result.handedness[i].first?.categoryName == "Left"
             var s = HandSample(pts: marks.map { simd_float2($0.x, $0.y) * size }, right: right)
             if result.worldLandmarks.indices.contains(i), result.worldLandmarks[i].count == 21 {
                 s.world = result.worldLandmarks[i].map { simd_float3($0.x, $0.y, $0.z) }
@@ -221,13 +220,11 @@ final class HandDetector {
     }
 
     #if canImport(MediaPipeTasksVision)
-    // o MediaPipe quer BGRA; o ARKit entrega YUV (reduzido; maior = dedos mais precisos)
+    // o MediaPipe quer BGRA; o ARKit entrega YUV (reduzido para 640 de largura)
     private func convert(_ image: CVPixelBuffer) -> CVPixelBuffer? {
-        let w = Int(Cfg.f("trackWidth", 960))
-        let scale = CGFloat(w) / CGFloat(CVPixelBufferGetWidth(image))
-        let h = Int(CGFloat(CVPixelBufferGetHeight(image)) * scale)
-        if pool == nil || poolWidth != w {
-            poolWidth = w
+        let scale = 640 / CGFloat(CVPixelBufferGetWidth(image))
+        let w = 640, h = Int(CGFloat(CVPixelBufferGetHeight(image)) * scale)
+        if pool == nil {
             let attrs: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferWidthKey as String: w, kCVPixelBufferHeightKey as String: h,

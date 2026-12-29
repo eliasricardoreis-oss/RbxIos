@@ -29,9 +29,15 @@ struct HandControllers {
         var trigger: Float = 0
         var buttons: UInt32 = 0
         var stamp: Double = 0
+        // segurando o PS Move: botoes lidos da posicao dos dedos
+        var indexRest: Float = 0, thumbRest: Float = 0
+        var moveA = false, moveB = false, moveGrip = false
+        var moveTrigger: Float = 0
+        var fingersAt: Double = 0
     }
 
     var menu = false            // toque longo na tela
+    var holding = [false, false]    // a camera esta vendo a bolinha deste controle
     private var gestureMenu = false
     private(set) var clicks = 0             // conta apertos, para a vibracao de clique
     var wantsRecenter = false
@@ -83,6 +89,21 @@ struct HandControllers {
         var s = hands[h]
 
         func reach(_ i: Int) -> Float? { j[i].map { simd_distance(wrist, $0) / palm } }
+
+        if holding[h] {
+            readFingers(&s, j, palm: palm, now: now)
+            if let index = j[5], let little = j[17] {
+                let z = -simd_normalize(palmBase - wrist)
+                var y = index - little
+                y = simd_normalize(y - z * simd_dot(y, z))
+                let m = simd_float3x3(simd_cross(y, z), y, z)
+                if m.determinant.isFinite && abs(m.determinant - 1) < 0.1 {
+                    s.rot = simd_slerp(s.rot, simd_quatf(m), 0.35)
+                }
+            }
+            hands[h] = s
+            return
+        }
 
         // punho: medio, anelar e mindinho dobrados (com histerese)
         let curls = [12, 16, 20].compactMap(reach)
@@ -230,6 +251,74 @@ struct HandControllers {
         hands[h] = s
     }
 
+    // Dedos em volta do Move. A posicao "em repouso" de cada dedo e aprendida sozinha.
+    private mutating func readFingers(_ s: inout Hand, _ j: [simd_float3?], palm: Float, now: Double) {
+        guard let wrist = j[0] else { return }
+        let dt = Float(min(now - s.fingersAt, 0.2))
+        s.fingersAt = now
+        let wasA = s.moveA, wasB = s.moveB, wasTrigger = s.moveTrigger > 0.6
+
+        // gatilho: indicador dobrando em relacao ao repouso
+        if let tip = j[8] {
+            let r = simd_distance(wrist, tip) / palm
+            s.indexRest = max(r, s.indexRest - dt * 0.03)
+            s.moveTrigger = simd_clamp((s.indexRest - r - 0.12) / 0.3, 0, 1)
+        }
+        // A/X: polegar descendo na direcao dos botoes
+        if let thumb = j[4], let knuckle = j[5] {
+            let r = simd_distance(thumb, knuckle) / palm
+            s.thumbRest = max(r, s.thumbRest - dt * 0.03)
+            s.moveA = s.thumbRest - r > (s.moveA ? 0.1 : 0.2)
+        }
+        // B/Y: esticar o mindinho. Grip: esticar o dedo do meio
+        if let tip = j[20] { s.moveB = simd_distance(wrist, tip) / palm > (s.moveB ? 1.45 : 1.65) }
+        if let tip = j[12] { s.moveGrip = simd_distance(wrist, tip) / palm > (s.moveGrip ? 1.55 : 1.75) }
+
+        if (s.moveA && !wasA) || (s.moveB && !wasB) || (s.moveTrigger > 0.6 && !wasTrigger) { clicks += 1 }
+    }
+
+    // a bolinha manda na posicao; chamado a cada quadro da camera
+    mutating func move(hand h: Int, ball: simd_float3, pose: simd_float4x4) {
+        let now = CACurrentMediaTime()
+        var s = hands[h]
+        // sem a mao visivel ha um tempo: aponta para onde a cabeca aponta e solta tudo
+        if now - s.fingersAt > 0.4 {
+            s.rot = simd_slerp(s.rot, simd_quatf(pose), 0.15)
+            s.moveA = false; s.moveB = false; s.moveTrigger = 0
+        }
+        // a mao fica ~10 cm atras da bolinha
+        let p = ball + s.rot.act(simd_float3(0, 0, 0.1))
+        let dt = now - (s.history.last?.t ?? 0)
+        if dt > 0.2 { s.history = []; s.velocity = .zero }
+        s.history.append((p, now))
+        s.history.removeAll { now - $0.t > 0.12 }
+        if let first = s.history.first, now - first.t > 0.02 {
+            s.velocity += ((p - first.p) / Float(now - first.t) - s.velocity) * 0.7
+        }
+        let out = Self.reached(p, h, pose)
+        s.pos = p
+        s.out = out
+        s.offset = out - p
+        let local = pose.inverse * simd_float4(p.x, p.y, p.z, 1)
+        s.local = simd_float3(local.x, local.y, local.z)
+        s.spin = .zero
+        s.stamp = now
+        s.fist = s.moveGrip
+
+        var buttons: UInt32 = 0
+        if s.moveA { buttons |= h == 0 ? 0x100 : 0x1 }
+        if s.moveB { buttons |= h == 0 ? 0x200 : 0x2 }
+        if h == 0 { buttons |= menuBit }
+        s.buttons = buttons
+        s.trigger = s.moveTrigger
+
+        let q = s.rot.vector, v = s.velocity * Cfg.reach
+        kl_ovrp_set_hand_motion(Int32(h), out.x, out.y + Cfg.height, out.z,
+                                q.x, q.y, q.z, q.w, v.x, v.y, v.z, 0, 0, 0)
+        TouchInput.send(Int32(h), buttons, buttons, s.moveTrigger, s.moveGrip ? 1 : 0, 0, 0)
+        hands[h] = s
+    }
+
     // alcance: escala a partir da cabeca + ganho extra quando o braco estica (tecnica Go-Go)
     private static func reached(_ p: simd_float3, _ h: Int, _ pose: simd_float4x4) -> simd_float3 {
         let head = simd_float3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
@@ -259,6 +348,7 @@ struct HandControllers {
 
     // camera perdeu a mao: desliza com a ultima velocidade e depois acompanha a cabeca
     mutating func coast(hand h: Int, pose: simd_float4x4, gone: Double) {
+        if holding[h] { return }
         guard let pos = hands[h].pos else { return }
         var s = hands[h]
         var p: simd_float3
@@ -286,6 +376,7 @@ struct HandControllers {
     }
 
     mutating func lost(_ h: Int) {
+        if holding[h] { return }
         let rot = hands[h].rot
         hands[h] = Hand()
         hands[h].rot = rot
