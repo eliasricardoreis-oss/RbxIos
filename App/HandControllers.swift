@@ -286,6 +286,7 @@ struct HandControllers {
             s.rot = simd_slerp(s.rot, simd_quatf(pose), 0.15)
             s.moveA = false; s.moveB = false; s.moveTrigger = 0
         }
+        if let gyro = PSLink.rotation(h) { s.rot = gyro }
         // a mao fica ~10 cm atras da bolinha
         let p = ball + s.rot.act(simd_float3(0, 0, 0.1))
         let dt = now - (s.history.last?.t ?? 0)

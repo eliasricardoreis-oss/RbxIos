@@ -30,6 +30,8 @@ struct SettingsView: View {
     @AppStorage("eyeScale") private var eyeScale = 1.0
     @AppStorage("msaa") private var msaa = 4.0
     @AppStorage("move") private var move = false
+    @AppStorage("ps4ip") private var ps4ip = ""
+    @AppStorage("ps4gyro") private var ps4gyro = false
     @AppStorage("moveLeft") private var moveLeft = false
     @AppStorage("moveSense") private var moveSense = 40.0
     @AppStorage("boost") private var boost = 0.8
@@ -78,6 +80,15 @@ struct SettingsView: View {
                 Toggle("Ciano é a mão esquerda", isOn: $moveLeft)
                 row("Exigência de cor (maior = menos falso)", $moveSense, 20...80)
                 Text("Gatilho: dobrar o indicador | A/X: baixar o polegar | B/Y: esticar o mindinho | Grip: esticar o dedo do meio. Magenta = a outra mão.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            TextField("IP do PS4 (app MoveHub)", text: $ps4ip)
+                .textFieldStyle(.roundedBorder)
+                .keyboardType(.numbersAndPunctuation)
+                .autocorrectionDisabled()
+            if !ps4ip.isEmpty {
+                Toggle("Giro pelo sensor do Move (experimental)", isOn: $ps4gyro)
+                Text("Ligue também o PS Move pela câmera. Move: T gatilho, botão Move grip, Xis A/X, Círculo B/Y, Triângulo clique, Start menu, Select recentraliza. Navigation: analógico, L2, L1.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             row("Alcance extra ao esticar", $boost, 0...3)

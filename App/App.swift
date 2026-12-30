@@ -40,6 +40,7 @@ final class VRController: UIViewController, ARSessionDelegate {
     private let haptics = Haptics()
     private var toys: Toys?
     private var move = MoveBall()
+    private var psWasActive = false
     private var moveNodes: [SCNNode] = []
     private var handScale: [Float] = [1, 1]           // o LiDAR calibra
     private var skeletons = [Skeleton(), Skeleton()]
@@ -258,6 +259,13 @@ final class VRController: UIViewController, ARSessionDelegate {
         let now = CACurrentMediaTime()
         if game { haptics.poll() }
         controllers.tick()
+        PSLink.tick()
+        if PSLink.wantsRecenter {
+            PSLink.wantsRecenter = false
+            recenter()
+        }
+        if PSLink.active || psWasActive { TouchInput.refresh() }
+        psWasActive = PSLink.active
         if MoveBall.on { move.update(frame, now: now) } else { move.clear() }
         for h in 0..<2 {
             let held = move.seen(h, now: now)
@@ -290,7 +298,7 @@ final class VRController: UIViewController, ARSessionDelegate {
                 let cm = move.hits[h].map { Int(simd_distance($0.position, simd_float3(eye.x, eye.y, eye.z)) * 100) } ?? 0
                 balls += " | MOVE \(h == 0 ? "E" : "D") \(cm)cm"
             }
-            let text = "E \(e) | D \(d)\(balls) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())"
+            let text = "E \(e) | D \(d)\(balls)\(PSLink.status) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())"
             labels.forEach { $0.text = text }
             frames = 0; detections = 0; since = now
         }

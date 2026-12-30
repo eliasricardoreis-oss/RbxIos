@@ -7,6 +7,7 @@ final class Haptics {
     private var engine: CHHapticEngine?
     private var player: CHHapticAdvancedPatternPlayer?
     private var playing = false
+    static var levels: [Float] = [0, 0]    // vai tambem para o Move, pelo PS4
     private let impact = UIImpactFeedbackGenerator(style: .light)
 
     func tap() {
@@ -29,7 +30,9 @@ final class Haptics {
         var level: Float = 0
         for h: Int32 in 0..<2 {
             var amp: Float = 0, seconds: Float = 0
-            if kl_ovrp_haptics_pull(h, &amp, &seconds) != 0 { level = max(level, amp) }
+            let on = kl_ovrp_haptics_pull(h, &amp, &seconds) != 0
+            Haptics.levels[Int(h)] = on ? amp : 0
+            if on { level = max(level, amp) }
         }
         set(Cfg.haptics ? level : 0)
     }

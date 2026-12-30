@@ -1,0 +1,10 @@
+MoveHub (PS4 -> iPhone)
+
+1. Instale out/IV0000-QMHB00001_00-MOVEHUB000000000.pkg no PS4 (GoldHEN > Package Installer).
+2. Ligue o PS Move (botao PS nele) e abra o MoveHub. A TV mostra o IP do PS4.
+3. Navigation (opcional): aperte PS nele e escolha OUTRO usuario (ex.: convidado).
+4. No iPhone: Ajustes > "IP do PS4" > digite o IP. Ligue tambem "PS Move pela camera".
+   Aceite o pedido de rede local. PS4 e iPhone na mesma rede.
+
+O que mandar se der errado: foto da tela do MoveHub (tem os codigos de erro).
+Recompilar (Linux): OO_PS4_TOOLCHAIN=/caminho/PS4Toolchain ./MoveHub/build.sh

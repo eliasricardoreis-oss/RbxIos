@@ -19,8 +19,18 @@ enum TouchInput {
         var v = hands[h]
         if h == 0 && (stick.x != 0 || stick.y != 0) { v.x = stick.x; v.y = stick.y }
         if h == 1 { v.index = max(v.index, trigger); if a { v.buttons |= 0x1 } }
+        // botoes de verdade vindos do PS4 valem mais que os gestos
+        if let p = PSLink.input(h) {
+            v.buttons = p.buttons | (v.buttons & 0x100000)
+            v.index = p.trigger
+            v.grip = p.grip
+            if let s = p.stick { v.x = s.x; v.y = s.y }
+        }
+        if h == 0 && PSLink.menu { v.buttons |= 0x100000 }
         kl_ovrp_set_controller_input(Int32(h), v.buttons, v.buttons, v.index, v.grip, v.x, v.y)
     }
+
+    static func refresh() { push(0); push(1) }
 
     private static func update() {
         trigger = right.count == 1 ? 1 : 0

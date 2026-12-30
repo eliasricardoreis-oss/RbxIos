@@ -20,6 +20,7 @@ targets:
       path: Info.plist
       properties:
         NSCameraUsageDescription: Camera usada para rastrear a cabeca e as maos
+        NSLocalNetworkUsageDescription: Recebe os controles enviados pelo PS4
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UIFileSharingEnabled: true
