@@ -27,9 +27,11 @@ enum TouchInput {
             if let s = p.stick { v.x = s.x; v.y = s.y }
         }
         if h == 0 && PSLink.menu { v.buttons |= 0x100000 }
+        if h == 0 && walk > 0 { v.y = max(v.y, walk) }
         kl_ovrp_set_controller_input(Int32(h), v.buttons, v.buttons, v.index, v.grip, v.x, v.y)
     }
 
+    static var walk: Float = 0     // andar balancando os bracos
     static func refresh() { push(0); push(1) }
 
     private static func update() {

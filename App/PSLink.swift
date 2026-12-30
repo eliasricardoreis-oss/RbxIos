@@ -7,7 +7,10 @@ import simd
 enum PSLink {
     private struct Move {
         var ok = false, trigger: Float = 0, buttons: UInt16 = 0
-        var gyro = simd_float3(0, 0, 0)
+        var gyro = simd_float3(0, 0, 0)     // eixos do aparelho
+        var acc = simd_float3(0, 0, 0)
+        var bias = simd_float3(0, 0, 0)     // desvio do giroscopio, medido parado
+        var spin = simd_float3(0, 0, 0)     // rad/s, eixos do app
     }
     private struct Pad {
         var ok = false, l2: Float = 0, r2: Float = 0, buttons: UInt32 = 0
@@ -22,6 +25,69 @@ enum PSLink {
     private static var host = ""
     private static var received = 0.0, sent = 0.0
     static var wantsRecenter = false
+    static var balls: [simd_float3?] = [nil, nil]   // ciano, magenta: em relacao a cabeca
+
+    // calibracao: 0 = nao esta calibrando, 1 = Move reto para a frente, 2 = apontando para cima
+    static var step = 0
+    static var captured = false             // para vibrar quando aceitar uma pose
+    private static var upPose = simd_float3(0, 0, 0)
+    // linhas: direita, cima e tras do app, escritos nos eixos do aparelho; e o valor de 1 g
+    private static var axes: (r: simd_float3, u: simd_float3, b: simd_float3, g: Float)? = load()
+
+    static var calibrated: Bool { axes != nil }
+
+    private static func load() -> (r: simd_float3, u: simd_float3, b: simd_float3, g: Float)? {
+        guard let v = UserDefaults.standard.array(forKey: "moveAxes") as? [Double], v.count == 10 else { return nil }
+        let f = v.map { Float($0) }
+        return (simd_float3(f[0], f[1], f[2]), simd_float3(f[3], f[4], f[5]), simd_float3(f[6], f[7], f[8]), f[9])
+    }
+
+    private static func capture(_ acc: simd_float3) {
+        let g = simd_length(acc)
+        guard g > 0.01 else { return }
+        if step == 1 {
+            upPose = acc
+            step = 2
+        } else {
+            let up = simd_normalize(upPose)
+            let a = simd_normalize(acc)
+            guard abs(simd_dot(a, up)) < 0.5 else { return }    // nao apontou para cima: tente de novo
+            let forward = simd_normalize(a - up * simd_dot(a, up))
+            let right = simd_cross(forward, up)
+            let back = -forward
+            let value = (simd_length(upPose) + g) / 2
+            axes = (right, up, back, value)
+            let all = [right.x, right.y, right.z, up.x, up.y, up.z, back.x, back.y, back.z, value]
+            UserDefaults.standard.set(all.map { Double($0) }, forKey: "moveAxes")
+            step = 0
+            turn = turn.map { _ in simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) }
+        }
+        captured = true
+    }
+
+    // giro integrado, com a inclinacao corrigida pela gravidade
+    private static func fuse(_ i: Int, dt: Float) {
+        guard let m = axes, moves[i].ok else { return }
+        func app(_ v: simd_float3) -> simd_float3 { simd_float3(simd_dot(v, m.r), simd_dot(v, m.u), simd_dot(v, m.b)) }
+        let g = simd_length(moves[i].acc) / m.g
+        let still = simd_length(moves[i].gyro - moves[i].bias) < 0.08 && abs(g - 1) < 0.04
+        if still { moves[i].bias += (moves[i].gyro - moves[i].bias) * 0.02 }
+        let w = app(moves[i].gyro - moves[i].bias)
+        moves[i].spin = w
+        let speed = simd_length(w)
+        if speed > 0.01 && speed < 60 { turn[i] = turn[i] * simd_quatf(angle: speed * dt, axis: w / speed) }
+        // parado ou quase (so a gravidade): puxa devagar o "para cima" para o lugar certo
+        if abs(g - 1) < 0.15 {
+            let measured = turn[i].act(simd_normalize(app(moves[i].acc)))
+            let axis = simd_cross(measured, simd_float3(0, 1, 0))
+            let n = simd_length(axis)
+            if n > 0.001 {
+                let angle = atan2(n, measured.y) * (speed < 0.5 ? 0.04 : 0.01)
+                turn[i] = simd_quatf(angle: angle, axis: axis / n) * turn[i]
+            }
+        }
+        turn[i] = simd_normalize(turn[i])
+    }
 
     static var active: Bool { CACurrentMediaTime() - received < 0.5 }
     private static var cyanHand: Int { Cfg.b("moveLeft", false) ? 0 : 1 }
@@ -43,6 +109,11 @@ enum PSLink {
         for i in 0..<2 {
             let hand = i == 0 ? cyanHand : 1 - cyanHand
             hello.append(UInt8(max(0, min(1, Haptics.levels[hand])) * 255))
+        }
+        for p in balls {       // para a TV mostrar onde o Move esta
+            hello.append(p == nil ? 0 : 1)
+            var v = [p?.x ?? 0, p?.y ?? 0, p?.z ?? 0]
+            v.withUnsafeMutableBytes { hello.append(contentsOf: $0) }
         }
         c.send(content: hello, completion: .idempotent)
     }
@@ -82,15 +153,17 @@ enum PSLink {
                 moves[i].buttons = raw.loadUnaligned(fromByteOffset: o + 2, as: UInt16.self)
                 let f = { (n: Int) in raw.loadUnaligned(fromByteOffset: o + 16 + n * 4, as: Float.self) }
                 moves[i].gyro = simd_float3(f(0), f(1), f(2))
-                // Select: recentraliza (aponte o Move para a frente)
+                moves[i].acc = simd_float3(f(-3), f(-2), f(-1))
+                // Select: confirma a pose da calibracao; fora dela, recentraliza
                 if moves[i].ok && moves[i].buttons & 0x01 != 0 && old & 0x01 == 0 {
-                    wantsRecenter = true
-                    turn = turn.map { _ in simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) }
+                    if step > 0 {
+                        capture(moves[i].acc)
+                    } else {
+                        wantsRecenter = true
+                        turn = turn.map { _ in simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) }
+                    }
                 }
-                let speed = simd_length(moves[i].gyro)
-                if moves[i].ok && speed > 0.02 && speed < 60 {
-                    turn[i] = simd_normalize(turn[i] * simd_quatf(angle: speed * dt, axis: moves[i].gyro / speed))
-                }
+                fuse(i, dt: dt)
             }
             for i in 0..<2 {
                 let o = 64 + i * 12
@@ -110,11 +183,13 @@ enum PSLink {
         }
     }
 
-    // giro pelo sensor do Move (experimental: eixos ainda nao conferidos no aparelho)
+    // giro pelo sensor do Move (so depois de calibrado)
     static func rotation(_ h: Int) -> simd_quatf? {
         let i = index(h)
-        return active && Cfg.b("ps4gyro", false) && moves[i].ok ? turn[i] : nil
+        return active && calibrated && step == 0 && Cfg.b("ps4gyro", true) && moves[i].ok ? turn[i] : nil
     }
+
+    static func spin(_ h: Int) -> simd_float3 { turn[index(h)].act(moves[index(h)].spin) }
 
     static var menu: Bool {
         active && ((moves[0].ok && moves[0].buttons & 0x08 != 0) || (moves[1].ok && moves[1].buttons & 0x08 != 0)
@@ -164,7 +239,9 @@ enum PSLink {
 
     static var status: String {
         guard !host.isEmpty else { return "" }
-        if !active { return " | PS4 --" }
-        return " | PS4 M\(moves.filter { $0.ok }.count)\(nav.ok ? "+nav" : "")\(ds4.ok ? "+ds4" : "")"
+        if !active { return " | PS4 desconectado" }
+        if step == 1 { return " | CAL 1/2: Move reto p/ frente, botoes p/ cima, Select" }
+        if step == 2 { return " | CAL 2/2: bolinha p/ o teto, Select" }
+        return " | PS4 conectado M\(moves.filter { $0.ok }.count)\(nav.ok ? "+nav" : "")\(ds4.ok ? "+ds4" : "")"
     }
 }

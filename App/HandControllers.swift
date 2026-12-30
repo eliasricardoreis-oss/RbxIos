@@ -29,6 +29,13 @@ struct HandControllers {
         var trigger: Float = 0
         var buttons: UInt32 = 0
         var stamp: Double = 0
+        var openSince: Double?          // punho abrindo (ainda nao confirmado)
+        var releaseSince: Double?       // pinca soltando (ainda nao confirmada)
+        var latched = false             // "pegar alternado" ligado
+        var latchAt: Double = 0
+        var lockPos: simd_float3?       // mira travada no comeco do gatilho
+        var lockAt: Double = 0
+        var grip: Bool { Cfg.b("gripToggle", false) ? latched : fist }
         // segurando o PS Move: botoes lidos da posicao dos dedos
         var indexRest: Float = 0, thumbRest: Float = 0
         var moveA = false, moveB = false, moveGrip = false
@@ -45,7 +52,7 @@ struct HandControllers {
     private var recenterDone = false
     private var hands = [Hand(), Hand()]
 
-    func gripping(_ h: Int) -> Bool { hands[h].fist }
+    func gripping(_ h: Int) -> Bool { hands[h].grip || (holding[h] && hands[h].fist) }
     // mao aberta, sem pinca, com a palma para o rosto
     func openPalm(_ h: Int) -> Bool {
         let s = hands[h]
@@ -109,7 +116,19 @@ struct HandControllers {
         let curls = [12, 16, 20].compactMap(reach)
         if curls.count >= 2 {
             let sorted = curls.sorted()
-            s.fist = sorted[1] < (s.fist ? 1.55 : 1.3)
+            let closed = sorted[1] < (s.fist ? 1.55 : 1.3)
+            if closed {
+                if !s.fist && now - s.latchAt > 0.35 {   // cada fechada alterna o "pegar"
+                    s.latched.toggle()
+                    s.latchAt = now
+                }
+                s.fist = true
+                s.openSince = nil
+            } else if s.fist {
+                // so solta se ficar aberto 150 ms: um quadro ruim nao derruba o objeto
+                if s.openSince == nil { s.openSince = now }
+                if now - (s.openSince ?? now) > 0.15 { s.fist = false }
+            }
         }
 
         // so o dedo mais proximo do polegar conta; solta mais longe do que pega
@@ -127,6 +146,13 @@ struct HandControllers {
                 s.candidate = best.0
             } else {
                 s.candidate = 0
+            }
+            // pinca tambem precisa ficar aberta um instante para soltar
+            if finger == 0 && s.finger != 0 {
+                if s.releaseSince == nil { s.releaseSince = now }
+                if now - (s.releaseSince ?? now) < 0.07 { finger = s.finger }
+            } else {
+                s.releaseSince = nil
             }
             if s.fist && finger != 8 { finger = 0 }
 
@@ -201,15 +227,19 @@ struct HandControllers {
         var target = simd_quatf(pose)
         if let index = j[5], let little = j[17] {
             let z = -simd_normalize(palmBase - wrist)
-            var y = index - little
+            // media dos quatro nos dos dedos: treme menos que so dois
+            var y = (index + (j[9] ?? index)) / 2 - (little + (j[13] ?? little)) / 2
             y = simd_normalize(y - z * simd_dot(y, z))
             let m = simd_float3x3(simd_cross(y, z), y, z)
             if m.determinant.isFinite && abs(m.determinant - 1) < 0.1 { target = simd_quatf(m) }
         }
         let previous = s.rot
+        if let gyro = PSLink.rotation(h) { target = gyro }
         // parado suaviza mais, girando rapido responde mais
         let turn = 2 * acos(min(abs(simd_dot(previous.vector, target.vector)), 1))
         s.rot = simd_slerp(previous, target, simd_clamp(0.2 + turn * 1.2, 0.2, 0.9))
+
+        if let gyro = PSLink.rotation(h) { s.rot = gyro }    // o sensor nao precisa suavizar
 
         // velocidade linear e angular medidas numa janela de ~100 ms
         let dt = now - (s.history.last?.t ?? 0)
@@ -227,6 +257,7 @@ struct HandControllers {
             s.spin += (w - s.spin) * 0.5
         }
         s.pos = palmBase
+        if PSLink.rotation(h) != nil { s.spin = PSLink.spin(h) }
 
         let local = pose.inverse * simd_float4(palmBase.x, palmBase.y, palmBase.z, 1)
         s.local = simd_float3(local.x, local.y, local.z)
@@ -238,6 +269,14 @@ struct HandControllers {
         }
 
         let q = s.rot.vector
+        // apertar o gatilho mexe a mao: segura a mira por 150 ms e solta suave
+        if Cfg.b("aimLock", true) {
+            if trigger > 0.2 && s.trigger <= 0.05 { s.lockPos = s.out; s.lockAt = now }
+            if let locked = s.lockPos, now - s.lockAt < 0.15 {
+                let k = Float((now - s.lockAt) / 0.15)
+                out = locked + (out - locked) * k * k
+            }
+        }
         let v = s.velocity * Cfg.reach, a = s.spin
         s.out = out
         s.trigger = trigger
@@ -247,7 +286,7 @@ struct HandControllers {
         kl_ovrp_set_hand_motion(Int32(h), out.x, out.y + Cfg.height, out.z,
                                 q.x, q.y, q.z, q.w, v.x, v.y, v.z, a.x, a.y, a.z)
         TouchInput.send(Int32(h), buttons, buttons,
-                                     trigger, s.fist ? 1 : 0, stick.x, stick.y)
+                                     trigger, s.grip ? 1 : 0, stick.x, stick.y)
         hands[h] = s
     }
 
@@ -302,7 +341,7 @@ struct HandControllers {
         s.offset = out - p
         let local = pose.inverse * simd_float4(p.x, p.y, p.z, 1)
         s.local = simd_float3(local.x, local.y, local.z)
-        s.spin = .zero
+        s.spin = PSLink.rotation(h) != nil ? PSLink.spin(h) : .zero
         s.stamp = now
         s.fist = s.moveGrip
 
@@ -315,8 +354,41 @@ struct HandControllers {
 
         let q = s.rot.vector, v = s.velocity * Cfg.reach
         kl_ovrp_set_hand_motion(Int32(h), out.x, out.y + Cfg.height, out.z,
-                                q.x, q.y, q.z, q.w, v.x, v.y, v.z, 0, 0, 0)
+                                q.x, q.y, q.z, q.w, v.x, v.y, v.z, s.spin.x, s.spin.y, s.spin.z)
         TouchInput.send(Int32(h), buttons, buttons, s.moveTrigger, s.moveGrip ? 1 : 0, 0, 0)
+        hands[h] = s
+    }
+
+    // so o giroscopio: a direcao vem do Move e a posicao e estimada (ombro, cotovelo, antebraco)
+    mutating func aim(hand h: Int, rotation: simd_quatf, pose: simd_float4x4) {
+        let now = CACurrentMediaTime()
+        var s = hands[h]
+        let head = simd_float3(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+        var right = simd_float3(pose.columns.0.x, 0, pose.columns.0.z)
+        right = simd_length(right) > 0.1 ? simd_normalize(right) : simd_float3(1, 0, 0)
+        let ahead = simd_cross(simd_float3(0, 1, 0), right)
+        let elbow = head + right * (h == 0 ? -0.2 : 0.2) + simd_float3(0, -0.4, 0) + ahead * 0.08
+        let p = elbow + rotation.act(simd_float3(0, 0, -0.32))
+
+        let dt = now - (s.history.last?.t ?? 0)
+        if dt > 0.2 { s.history = []; s.velocity = .zero }
+        s.history.append((p, now))
+        s.history.removeAll { now - $0.t > 0.12 }
+        if let first = s.history.first, now - first.t > 0.02 {
+            s.velocity += ((p - first.p) / Float(now - first.t) - s.velocity) * 0.7
+        }
+        s.rot = rotation
+        s.pos = p
+        s.out = p
+        s.offset = .zero
+        s.spin = PSLink.spin(h)
+        s.stamp = now
+        s.fist = (PSLink.input(h)?.grip ?? 0) > 0.5
+
+        let q = rotation.vector, v = s.velocity, a = s.spin
+        kl_ovrp_set_hand_motion(Int32(h), p.x, p.y + Cfg.height, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, a.x, a.y, a.z)
+        // os botoes do PS4 entram no TouchInput
+        TouchInput.send(Int32(h), h == 0 ? menuBit : 0, 0, 0, 0, 0, 0)
         hands[h] = s
     }
 
@@ -372,17 +444,19 @@ struct HandControllers {
         // o grip fica (nao larga o objeto); botoes e gatilho soltam logo
         let keep = gone < 0.25
         let bits = (keep ? s.buttons : 0) | (h == 0 ? menuBit : 0)
-        TouchInput.send(Int32(h), bits, bits, keep ? s.trigger : 0, s.fist ? 1 : 0, 0, 0)
+        TouchInput.send(Int32(h), bits, bits, keep ? s.trigger : 0, s.grip ? 1 : 0, 0, 0)
         hands[h] = s
     }
 
     mutating func lost(_ h: Int) {
         if holding[h] { return }
         let rot = hands[h].rot
+        let latched = hands[h].latched
         hands[h] = Hand()
         hands[h].rot = rot
+        hands[h].latched = latched      // no "pegar alternado", sumir da camera nao solta
         if h == 0 { gestureMenu = false }
         let bits = h == 0 ? menuBit : 0
-        TouchInput.send(Int32(h), bits, bits, 0, 0, 0, 0)
+        TouchInput.send(Int32(h), bits, bits, 0, hands[h].grip ? 1 : 0, 0, 0)
     }
 }

@@ -41,6 +41,9 @@ final class VRController: UIViewController, ARSessionDelegate {
     private var toys: Toys?
     private var move = MoveBall()
     private var psWasActive = false
+    private var walkUntil: Double = 0
+    private var breakFrom: Double = 0
+    private var pauseUntil: Double = 0
     private var moveNodes: [SCNNode] = []
     private var handScale: [Float] = [1, 1]           // o LiDAR calibra
     private var skeletons = [Skeleton(), Skeleton()]
@@ -259,23 +262,42 @@ final class VRController: UIViewController, ARSessionDelegate {
         let now = CACurrentMediaTime()
         if game { haptics.poll() }
         controllers.tick()
+        swingWalk(now: now)
+        for h in 0..<2 {
+            let slot = h == (Cfg.b("moveLeft", false) ? 0 : 1) ? 0 : 1     // 0 = ciano
+            var rel: simd_float3?
+            if move.seen(h, now: now), let hit = move.hits[h] {
+                let l = frame.camera.transform.inverse * simd_float4(hit.position.x, hit.position.y, hit.position.z, 1)
+                rel = simd_float3(l.x, l.y, l.z)
+            }
+            PSLink.balls[slot] = rel
+        }
         PSLink.tick()
+        if PSLink.captured {
+            PSLink.captured = false
+            haptics.tap()
+        }
         if PSLink.wantsRecenter {
             PSLink.wantsRecenter = false
             recenter()
         }
         if PSLink.active || psWasActive { TouchInput.refresh() }
         psWasActive = PSLink.active
-        if MoveBall.on { move.update(frame, now: now) } else { move.clear() }
+        let gyroOnly = Cfg.b("gyroOnly", false)
+        if MoveBall.on && !gyroOnly { move.update(frame, now: now) } else { move.clear() }
         for h in 0..<2 {
-            let held = move.seen(h, now: now)
+            let aim = gyroOnly ? PSLink.rotation(h) : nil
+            let held = aim != nil || move.seen(h, now: now)
             if controllers.holding[h] && !held {
                 controllers.holding[h] = false
                 controllers.lost(h)
             }
             controllers.holding[h] = held
             moveNodes[h].isHidden = !held
-            if held, let hit = move.hits[h] {
+            if let aim {
+                controllers.aim(hand: h, rotation: aim, pose: frame.camera.transform)
+                if let p = controllers.position(h) { moveNodes[h].simdPosition = p }
+            } else if held, let hit = move.hits[h] {
                 controllers.move(hand: h, ball: hit.position, pose: frame.camera.transform)
                 moveNodes[h].simdPosition = hit.position + controllers.offset(h)
             }
@@ -298,7 +320,23 @@ final class VRController: UIViewController, ARSessionDelegate {
                 let cm = move.hits[h].map { Int(simd_distance($0.position, simd_float3(eye.x, eye.y, eye.z)) * 100) } ?? 0
                 balls += " | MOVE \(h == 0 ? "E" : "D") \(cm)cm"
             }
-            let text = "E \(e) | D \(d)\(balls)\(PSLink.status) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())"
+            // relogio, bateria e aviso de pausa
+            let clock = DateFormatter()
+            clock.dateFormat = "HH:mm"
+            var extra = " | " + clock.string(from: Date())
+            let level = UIDevice.current.batteryLevel
+            if level >= 0 { extra += " \(Int(level * 100))%" }
+            let minutes = Double(Cfg.f("breakMin", 0))
+            if breakFrom == 0 { breakFrom = now }
+            if minutes > 0 && now - breakFrom > minutes * 60 {
+                breakFrom = now
+                pauseUntil = now + 15
+            }
+            if now < pauseUntil {
+                extra = " | HORA DE UMA PAUSA" + extra
+                haptics.tap()
+            }
+            let text = "E \(e) | D \(d)\(balls)\(PSLink.status) | \(engineName) \(detections) fps \(milliseconds)ms\(tracking)\(Surfaces.looking())\(extra)"
             labels.forEach { $0.text = text }
             frames = 0; detections = 0; since = now
         }
@@ -512,6 +550,23 @@ final class VRController: UIViewController, ARSessionDelegate {
             } else if gone > 0.08 {
                 controllers.coast(hand: h, pose: pose, gone: gone)
             }
+        }
+    }
+
+    // andar: balancar os dois bracos alternados empurra o analogico esquerdo
+    private func swingWalk(now: Double) {
+        var speed: Float = 0
+        if Cfg.b("armWalk", false) && now - seenAt[0] < 0.15 && now - seenAt[1] < 0.15 {
+            let a = controllers.velocity(0).y, b = controllers.velocity(1).y
+            if a * b < 0 && min(abs(a), abs(b)) > 0.25 {
+                speed = min((abs(a) + abs(b)) / 2, 1)
+                walkUntil = now + 0.35
+            }
+        }
+        let value = speed > 0 ? speed : (now < walkUntil ? TouchInput.walk : 0)
+        if value != TouchInput.walk {
+            TouchInput.walk = value
+            TouchInput.refresh()
         }
     }
 

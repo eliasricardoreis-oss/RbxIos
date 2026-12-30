@@ -31,7 +31,9 @@ struct SettingsView: View {
     @AppStorage("msaa") private var msaa = 4.0
     @AppStorage("move") private var move = false
     @AppStorage("ps4ip") private var ps4ip = ""
-    @AppStorage("ps4gyro") private var ps4gyro = false
+    @AppStorage("ps4gyro") private var ps4gyro = true
+    @State private var calibrating = false
+    @AppStorage("gyroOnly") private var gyroOnly = false
     @AppStorage("moveLeft") private var moveLeft = false
     @AppStorage("moveSense") private var moveSense = 40.0
     @AppStorage("boost") private var boost = 0.8
@@ -87,10 +89,22 @@ struct SettingsView: View {
                 .keyboardType(.numbersAndPunctuation)
                 .autocorrectionDisabled()
             if !ps4ip.isEmpty {
-                Toggle("Giro pelo sensor do Move (experimental)", isOn: $ps4gyro)
+                Toggle("Giro pelo sensor do Move", isOn: $ps4gyro)
+                Toggle("Só giroscópio (não usa a câmera no Move)", isOn: $gyroOnly)
+                Button("Calibrar giro") {
+                    PSLink.step = 1
+                    calibrating = true
+                }
+                if calibrating {
+                    Text("Entre no modo teste. 1) Move reto para a frente, botões para cima: Select. 2) Bolinha apontando para o teto: Select. Vibra quando aceita.")
+                        .font(.footnote)
+                } else if !PSLink.calibrated {
+                    Text("Sem calibrar, o giro vem da mão.").font(.footnote).foregroundStyle(.secondary)
+                }
                 Text("Ligue também o PS Move pela câmera. Move: T gatilho, botão Move grip, Xis A/X, Círculo B/Y, Triângulo clique, Start menu, Select recentraliza. Navigation: analógico, L2, L1.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            ExtrasView()
             row("Alcance extra ao esticar", $boost, 0...3)
             row("Manter mão fora da câmera (s)", $coast, 0.3...3)
             row("Altura dos olhos (m)", $height, 0.8...2.1)
@@ -162,6 +176,29 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("\(title): \(value.wrappedValue, specifier: "%.2f")").font(.footnote)
             Slider(value: value, in: range)
+        }
+    }
+}
+
+// extras da v30 (em uma view separada para o compilador nao engasgar)
+struct ExtrasView: View {
+    @AppStorage("aimLock") private var aimLock = true
+    @AppStorage("gripToggle") private var gripToggle = false
+    @AppStorage("armWalk") private var armWalk = false
+    @AppStorage("breakMin") private var breakMin = 0.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Travar a mira ao apertar o gatilho", isOn: $aimLock)
+            Toggle("Pegar alternado (fecha pega, fecha solta)", isOn: $gripToggle)
+            Toggle("Andar balançando os braços", isOn: $armWalk)
+            Picker("Lembrete de pausa", selection: $breakMin) {
+                Text("Sem pausa").tag(0.0)
+                Text("15 min").tag(15.0)
+                Text("30 min").tag(30.0)
+                Text("60 min").tag(60.0)
+            }
+            .pickerStyle(.segmented)
         }
     }
 }
